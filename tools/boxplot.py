@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-tools/boxplot.py — Boxplot with strip overlay for S2 aggregation area data.
+tools/boxplot.py — Size-scaled dot plot with median line for S2 aggregation area data.
 
 Usage:
     python3 tools/boxplot.py config.txt folder1/ folder2/ [... up to 6]
 
 Each folder is treated as one condition.
 All *_aggregations.csv files found in a folder are merged into one group.
-The area_um2 column is plotted.
+The area_um2 column is plotted; marker area is proportional to area_um2.
 
 Config file: INI format (see config_example.txt)
 """
@@ -29,6 +29,9 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
 MAX_GROUPS = 6
+
+MARKER_AREA_MAX = 900.0  # marker area (pt²) of the largest value in the figure
+MARKER_AREA_MIN = 6.0    # floor so that tiny aggregations stay visible
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -183,12 +186,54 @@ def draw_sig_bar(
     )
 
 
+def marker_areas(values: np.ndarray, vmax: float) -> np.ndarray:
+    """Marker area (pt²) proportional to value. Area, not diameter, so sizes aren't exaggerated."""
+    return np.maximum(values / vmax * MARKER_AREA_MAX, MARKER_AREA_MIN)
+
+
+def swarm_offsets(
+    ax: plt.Axes,
+    values: np.ndarray,
+    areas: np.ndarray,
+    step: float = 0.01,
+    limit: float = 0.42,
+) -> np.ndarray:
+    """Horizontal offsets that keep markers from overlapping, largest placed first.
+
+    Needs the final axis limits and layout. If a row is too crowded to fit within
+    ±limit, the least-overlapping position is used.
+    """
+    px, py = np.abs(
+        ax.transData.transform((1, 1)) - ax.transData.transform((0, 0))
+    ) * 72 / ax.figure.dpi  # points per data unit
+    radii = np.sqrt(areas) / 2
+
+    # 0, +step, -step, +2*step, ... (closest to the centre first)
+    k = np.arange(1, int(round(limit / step)) + 1) * step
+    candidates = np.concatenate([[0.0], np.column_stack([k, -k]).ravel()])
+
+    offsets = np.zeros(len(values))
+    order = np.argsort(-areas, kind="stable")
+    for rank, i in enumerate(order):
+        placed = order[:rank]
+        if len(placed) == 0:
+            continue
+        dist = np.hypot(
+            (candidates[:, None] - offsets[placed]) * px,
+            (values[i] - values[placed]) * py,
+        )
+        clearance = (dist - radii[i] - radii[placed]).min(axis=1)
+        free = np.flatnonzero(clearance >= 0.5)
+        offsets[i] = candidates[free[0] if len(free) else clearance.argmax()]
+    return offsets
+
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Boxplot of S2 aggregation area_um2 across conditions.",
+        description="Size-scaled dot plot of S2 aggregation area_um2 across conditions.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("config", type=Path, help="INI config file")
@@ -242,50 +287,16 @@ def main() -> None:
     # ── Figure ────────────────────────────────────────────────────────────────
     fig, ax = plt.subplots(figsize=(max(6, n * 2 + 2), 6))
 
-    hatch_patterns = ["", "///", "...", "xxx", "+++", r"\\\\"]
-
-    bp = ax.boxplot(
-        group_data,
-        labels=group_labels,
-        patch_artist=True,
-        widths=0.5,
-        zorder=2,
-    )
-
-    for i, patch in enumerate(bp["boxes"]):
-        patch.set_facecolor("white")
-        patch.set_edgecolor("black")
-        patch.set_linewidth(1.5)
-        patch.set_hatch(hatch_patterns[i % len(hatch_patterns)])
-
-    for part in ["whiskers", "caps", "medians"]:
-        for elem in bp[part]:
-            elem.set_color("black")
-            elem.set_linewidth(1.5)
-
-    for flier in bp["fliers"]:
-        flier.set(marker="o", color="black", markersize=5, alpha=0.5)
-
-    # Strip plot — jittered raw data points
-    rng = np.random.default_rng(seed=42)
-    for i, data in enumerate(group_data):
-        jitter = rng.normal(0, 0.07, size=len(data))
-        ax.scatter(
-            np.full(len(data), i + 1) + jitter,
-            data,
-            color="black", alpha=0.35, s=18, zorder=3,
-        )
-
     # n= labels
     all_vals   = [v for d in group_data for v in d]
     y_data_max = max(all_vals)
-    y_n_label  = y_data_max * 1.04
+    y_n_label  = y_data_max * 1.12  # clears the largest marker
 
     for i, data in enumerate(group_data):
         ax.text(i + 1, y_n_label, f"n={len(data)}", ha="center", fontsize=11)
 
     # ── Significance bars ─────────────────────────────────────────────────────
-    y_sig_base = y_data_max * 1.15
+    y_sig_base = y_data_max * 1.22
     dy         = y_data_max * 0.10   # bar height
     y_step     = dy * 1.4            # collision detection granularity
 
@@ -319,6 +330,8 @@ def main() -> None:
     # Axis styling
     y_top = max(heights, default=y_sig_base) + dy * 2.5
     ax.set_ylim(bottom=0, top=y_top)
+    ax.set_xlim(0.4, n + 0.6)
+    ax.set_xticks(range(1, n + 1), group_labels)
     ax.set_ylabel("Aggregation area (µm²)", fontsize=13)
     ax.set_title(title, fontsize=14)
     ax.tick_params(axis="both", labelsize=12)
@@ -326,6 +339,18 @@ def main() -> None:
     ax.spines["right"].set_visible(False)
 
     plt.tight_layout()
+
+    # ── Data points + median ──────────────────────────────────────────────────
+    # Drawn last: the overlap-free layout depends on the final axis geometry.
+    for i, data in enumerate(group_data):
+        values = np.asarray(data, dtype=float)
+        areas  = marker_areas(values, y_data_max)
+        ax.hlines(np.median(values), i + 0.52, i + 1.48, color="crimson", lw=1.5, zorder=2)
+        ax.scatter(
+            i + 1 + swarm_offsets(ax, values, areas), values, s=areas,
+            facecolor=(0.6, 0.6, 0.6, 0.6), edgecolor="black", linewidth=0.6,
+            zorder=3, clip_on=False,
+        )
 
     if output_file:
         out = Path(output_file)
